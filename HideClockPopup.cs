@@ -7,7 +7,8 @@
 // Build it with build.bat.
 
 using System;
-using System.Collections.Generic;
+using System.Diagnostics;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -16,11 +17,13 @@ static class HideClockPopup
 {
     // How the clock button's name starts. Change this if Windows is not in English.
     const string ClockName = "Clock";
-    const int LookupSeconds = 5;
+    const int LookupSeconds = 60, RetrySeconds = 3;
 
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] struct MSG { public IntPtr Window; public uint Message; public IntPtr W, L; public uint Time; public POINT Point; }
-    struct Area { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    // A clock's edges, measured from the right end of its taskbar.
+    class Span { public int Left, Right; }
     delegate void WinEventProc(IntPtr hook, uint type, IntPtr window, int item, int child, uint thread, uint time);
 
     [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, WinEventProc proc, uint process, uint thread, uint flags);
@@ -28,22 +31,25 @@ static class HideClockPopup
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string className, string title);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window, uint relation);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out RECT rect);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT point);
     [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr context);
 
     const uint EVENT_OBJECT_SHOW = 0x8002;
     static WinEventProc onShow;   // Kept here so it is never garbage collected.
-    static volatile Area[] clocks = new Area[0];
+    // The last known positions. They are kept when a lookup finds nothing.
+    static volatile Span mainClock, otherClock;
 
     [MTAThread]
-    static void Main()
+    static void Main(string[] arguments)
     {
+        SetProcessDpiAwarenessContext(new IntPtr(-4));
+        if (arguments.Length > 0 && arguments[0] == "--find") { PrintClocks(); return; }
         bool first;
         using (new Mutex(true, "Local\\ClockTooltip", out first))
         {
             if (!first) return;
-            SetProcessDpiAwarenessContext(new IntPtr(-4));
             var finder = new Thread(TrackClocks, 256 * 1024);
             finder.IsBackground = true;
             finder.Start();
@@ -59,18 +65,15 @@ static class HideClockPopup
         if (item != 0 || window == IntPtr.Zero || ClassOf(window) != "Xaml_WindowedPopupClass") return;
         // Hover popups belong to the taskbar window. The right-click menu is the same kind of
         // window but has no owner, so it is left alone.
-        string owner = ClassOf(GetWindow(window, 4));
+        IntPtr bar = GetWindow(window, 4);
+        string owner = ClassOf(bar);
         if (owner != "Shell_TrayWnd" && owner != "Shell_SecondaryTrayWnd") return;
+        Span clock = owner == "Shell_TrayWnd" ? mainClock : otherClock ?? mainClock;
         POINT pointer;
-        if (!GetCursorPos(out pointer)) return;
-        foreach (Area clock in clocks)
-        {
-            if (pointer.X >= clock.Left && pointer.X < clock.Right && pointer.Y >= clock.Top && pointer.Y < clock.Bottom)
-            {
-                ShowWindowAsync(window, 0);
-                return;
-            }
-        }
+        RECT area;
+        if (clock == null || !GetCursorPos(out pointer) || !GetWindowRect(bar, out area)) return;
+        if (pointer.X >= area.Right - clock.Left && pointer.X < area.Right - clock.Right
+            && pointer.Y >= area.Top && pointer.Y < area.Bottom) ShowWindowAsync(window, 0);
     }
 
     static readonly StringBuilder className = new StringBuilder(64);
@@ -82,70 +85,78 @@ static class HideClockPopup
         return className.ToString();
     }
 
-    // The clock's position shifts as the time gets wider or narrower, and taskbars come and go.
+    // The clock's position shifts a little as the time gets wider or narrower.
     static void TrackClocks()
+    {
+        while (true)
+        {
+            bool found = false;
+            try
+            {
+                foreach (string line in AskFinder().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string[] part = line.Split(' ');
+                    var span = new Span { Left = int.Parse(part[1]), Right = int.Parse(part[2]) };
+                    if (part[0] == "Shell_TrayWnd") mainClock = span; else otherClock = span;
+                    found = true;
+                }
+            }
+            catch (Exception) { }   // Try again shortly.
+            Thread.Sleep((found ? LookupSeconds : RetrySeconds) * 1000);
+        }
+    }
+
+    // Asking where a taskbar button is happens in a separate copy of this program that exits
+    // right after. Windows sometimes reports an empty taskbar to programs that stay connected
+    // to it, and this also keeps the memory use down.
+    static string AskFinder()
+    {
+        var start = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--find");
+        start.UseShellExecute = false;
+        start.RedirectStandardOutput = true;
+        using (Process finder = Process.Start(start))
+        {
+            var answer = finder.StandardOutput.ReadToEndAsync();
+            if (finder.WaitForExit(10000)) return answer.Result;
+            finder.Kill();
+            return "";
+        }
+    }
+
+    // Runs in the short-lived copy: prints each taskbar's name and its clock's edges.
+    static void PrintClocks()
     {
         var automation = (IUIAutomation)new CUIAutomation();
         IntPtr isButton;
         automation.CreatePropertyCondition(UIA_ControlType, UIA_Button, out isButton);
-        while (true)
-        {
-            clocks = FindClocks(automation, isButton);
-            Thread.Sleep(LookupSeconds * 1000);
-        }
-    }
-
-    static Area[] FindClocks(IUIAutomation automation, IntPtr isButton)
-    {
-        var found = new List<Area>();
         foreach (string bar in new[] { "Shell_TrayWnd", "Shell_SecondaryTrayWnd" })
         {
             IntPtr window = IntPtr.Zero;
             while ((window = FindWindowEx(IntPtr.Zero, window, bar, null)) != IntPtr.Zero)
             {
-                IUIAutomationElement taskbar = null;
-                IUIAutomationElementArray buttons = null;
-                try
+                RECT area;
+                if (!GetWindowRect(window, out area)) continue;
+                IUIAutomationElement taskbar;
+                IUIAutomationElementArray buttons;
+                automation.ElementFromHandle(window, out taskbar);
+                taskbar.FindAll(TreeScope_Descendants, isButton, out buttons);
+                int count;
+                buttons.GetLength(out count);
+                for (int i = 0; i < count; i++)
                 {
-                    automation.ElementFromHandle(window, out taskbar);
-                    taskbar.FindAll(TreeScope_Descendants, isButton, out buttons);
-                    int count;
-                    buttons.GetLength(out count);
-                    for (int i = 0; i < count; i++)
-                    {
-                        IUIAutomationElement button;
-                        buttons.GetElement(i, out button);
-                        try { AddIfClock(button, found); }
-                        finally { Marshal.ReleaseComObject(button); }
-                    }
-                }
-                catch (Exception) { }   // The taskbar is restarting. The next pass finds it again.
-                finally
-                {
-                    if (buttons != null) Marshal.ReleaseComObject(buttons);
-                    if (taskbar != null) Marshal.ReleaseComObject(taskbar);
+                    IUIAutomationElement button;
+                    object type, name, bounds;
+                    buttons.GetElement(i, out button);
+                    button.GetCurrentPropertyValue(UIA_ClassName, out type);
+                    if (!((string)type).StartsWith("SystemTray.", StringComparison.Ordinal)) continue;
+                    button.GetCurrentPropertyValue(UIA_Name, out name);
+                    if (!((string)name).StartsWith(ClockName, StringComparison.OrdinalIgnoreCase)) continue;
+                    button.GetCurrentPropertyValue(UIA_BoundingRectangle, out bounds);
+                    var box = (double[])bounds;   // Left, top, width, height.
+                    if (box[2] > 0) Console.WriteLine("{0} {1} {2}", bar, area.Right - (int)box[0], area.Right - (int)(box[0] + box[2]));
                 }
             }
         }
-        return found.ToArray();
-    }
-
-    static void AddIfClock(IUIAutomationElement button, List<Area> found)
-    {
-        object type, name, bounds;
-        button.GetCurrentPropertyValue(UIA_ClassName, out type);
-        if (!((string)type).StartsWith("SystemTray.", StringComparison.Ordinal)) return;
-        button.GetCurrentPropertyValue(UIA_Name, out name);
-        if (!((string)name).StartsWith(ClockName, StringComparison.OrdinalIgnoreCase)) return;
-        button.GetCurrentPropertyValue(UIA_BoundingRectangle, out bounds);
-        var box = (double[])bounds;   // Left, top, width, height.
-        if (box[2] <= 0 || box[3] <= 0) return;
-        Area area;
-        area.Left = (int)box[0];
-        area.Top = (int)box[1];
-        area.Right = (int)(box[0] + box[2]);
-        area.Bottom = (int)(box[1] + box[3]);
-        found.Add(area);
     }
 
     // Windows' own UI Automation, declared by hand because the .NET wrapper uses far more

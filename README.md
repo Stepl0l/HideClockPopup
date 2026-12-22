@@ -5,42 +5,39 @@ Windows 11 taskbar clock.
 
 - Clicking and right-clicking the clock work as usual.
 - The popups of the other taskbar icons still appear.
-- It uses about 11 MB of memory.
+- It uses about 13 MB of memory.
 
-## Usage
+![Before and after](before-after.png)
 
-Download `HideClockPopup.exe` and run it. There is no installer and no window: it just
-starts working after a few seconds.
+## Install
 
-The app isn't code-signed, so Windows may show a SmartScreen warning the first time you
-run it.
-
-## Start it at sign-in
-
-Save `HideClockPopup.exe` somewhere permanent, set the path in the first line, and run
-this in PowerShell:
+Open PowerShell (press Start and type `powershell`), paste this line and press Enter:
 
 ```powershell
-$app = "$HOME\Documents\HideClockPopup\HideClockPopup.exe"
-
-$action = New-ScheduledTaskAction -Execute "`"$app`""
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit ([TimeSpan]::Zero)
-Register-ScheduledTask -TaskName "Hide clock popup" -Action $action -Trigger $trigger -Settings $settings
-Start-ScheduledTask -TaskName "Hide clock popup"
+irm https://raw.githubusercontent.com/Stepl0l/HideClockPopup/main/install.ps1 | iex
 ```
 
-It does not need administrator rights.
+That's it. It starts right away, and again every time you sign in. It does not need administrator rights. Run the same line again to update.
 
-## Remove it
+The line downloads [install.ps1](install.ps1) from this repo and runs it, so you can read
+it first. It puts `HideClockPopup.exe` in `%LOCALAPPDATA%\Programs\HideClockPopup` and adds a
+scheduled task that starts it.
+
+If you downloaded this repo as a ZIP instead, extract it, open PowerShell in that folder
+and run `powershell -ExecutionPolicy Bypass -File .\install.ps1`.
+
+## Uninstall
 
 ```powershell
-Stop-ScheduledTask -TaskName "Hide clock popup"
-Unregister-ScheduledTask -TaskName "Hide clock popup"
+irm https://raw.githubusercontent.com/Stepl0l/HideClockPopup/main/uninstall.ps1 | iex
 ```
 
-Then delete the file. If you started it by hand, end `HideClockPopup.exe` in Task Manager.
+## Run it without installing
+
+Download `HideClockPopup.exe` and run it. There is no window: it just starts working after a few
+seconds. To stop it, end it in Task Manager.
+
+The app isn't code-signed, so Windows may show a SmartScreen warning.
 
 ## Build from source
 
